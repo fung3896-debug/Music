@@ -1,0 +1,160 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
+<title>唱准音 小猫爬树</title>
+<style>
+html,body{margin:0;height:100%;overflow:hidden;background:#bfe6ff;font-family:sans-serif;user-select:none;-webkit-user-select:none}
+#app{display:flex;flex-direction:column;height:100%}
+canvas{flex:1;width:100%;min-height:0;display:block}
+#p{background:#fff;padding:10px 14px 16px;text-align:center}
+#msg{font-size:20px;font-weight:bold;min-height:26px}
+#info{font-size:13px;color:#666;min-height:18px}
+.row{display:flex;gap:8px;align-items:center;justify-content:center;margin-top:8px;font-size:13px}
+button,select{font-size:17px;padding:10px 16px;border-radius:24px;border:0;background:#eee}
+#go{background:#ff8a3d;color:#fff}
+input{flex:1}meter{width:70px}
+</style></head><body>
+<div id="app"><canvas id="c"></canvas>
+<div id="p">
+<div id="msg">按「开始」并允许使用麦克风</div><div id="info"></div>
+<div class="row">
+<select id="lv"><option value="0">第1关 只唱 C</option><option value="1">第2关 C E G</option><option value="2">第3关 音阶</option></select>
+<button id="hear">🔊 听示范</button><button id="go">开始</button></div>
+<div class="row">灵敏度<input id="sen" type="range" min="1" max="10" value="6"><meter id="vol" min="0" max="0.2"></meter></div>
+</div></div>
+<script>
+const NAMES=['C','C#','D','D#','E','F','F#','G','G#','A','A#','B'];
+const SOL={0:'Do',2:'Re',4:'Mi',5:'Fa',7:'Sol',9:'La',11:'Ti'};
+const LEVELS=[{notes:[0,0,0,0,0],tol:50},{notes:[0,4,7,4,0],tol:40},{notes:[0,2,4,5,7,9,11,0],tol:25}];
+const HOLD=1.0;
+const $=id=>document.getElementById(id), cv=$('c'), g=cv.getContext('2d');
+let ac,an,buf,step=0,hold=0,armed=true,quiet=0,muteUntil=0,last=0,lastDet=0,hist=[];
+let cat={from:0,to:0,t:1}, won=false;
+const lv=()=>LEVELS[$('lv').value];
+const label=n=>NAMES[n]+'（'+SOL[n]+'）';
+
+/* YIN pitch detection; returns Hz or 0 */
+function detect(x,sr){
+  const W=2048, max=Math.min(Math.floor(sr/80),x.length-W), min=Math.floor(sr/1200);
+  const d=new Float32Array(max+1); d[0]=1; let sum=0;
+  for(let t=1;t<=max;t++){let s=0;for(let i=0;i<W;i++){const v=x[i]-x[i+t];s+=v*v;} sum+=s; d[t]=sum?s*t/sum:1;}
+  for(let t=min;t<max;t++){
+    if(d[t]<0.15){
+      while(t+1<max&&d[t+1]<d[t])t++;
+      const a=d[t-1],b=d[t],c=d[t+1],den=a-2*b+c;
+      return sr/(t+(den?(a-c)/(2*den):0));
+    }
+  }
+  return 0;
+}
+/* cents from target pitch class, any octave */
+function centsOff(f,pc){
+  const m=69+12*Math.log2(f/440);
+  return ((((m-pc+6)%12)+12)%12-6)*100;
+}
+
+function prompt_(){ $('msg').textContent='请唱 '+label(lv().notes[step]); $('info').textContent='第 '+(step+1)+' / '+lv().notes.length+' 层'; }
+function reset(){step=0;hold=0;armed=true;won=false;hist=[];cat={from:0,to:0,t:1}; if(ac)prompt_(); else $('info').textContent='';}
+
+async function start(){
+  if(ac){ac.resume();reset();return;}
+  try{
+    const C=window.AudioContext||window.webkitAudioContext; const ctx=new C();
+    const stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:true}});
+    await ctx.resume();
+    an=ctx.createAnalyser(); an.fftSize=4096; buf=new Float32Array(an.fftSize);
+    ctx.createMediaStreamSource(stream).connect(an); ac=ctx;
+    $('go').textContent='重玩'; reset();
+  }catch(e){ $('msg').textContent='打不开麦克风'; $('info').textContent='请用 https 网址打开，并允许麦克风权限'; }
+}
+function hear(){
+  const C=window.AudioContext||window.webkitAudioContext;
+  const ctx=ac||(hear.ctx=hear.ctx||new C()); ctx.resume();
+  const pc=lv().notes[Math.min(step,lv().notes.length-1)];
+  const o=ctx.createOscillator(), v=ctx.createGain(), t=ctx.currentTime;
+  o.type='triangle'; o.frequency.value=261.63*Math.pow(2,pc/12);
+  v.gain.setValueAtTime(0,t); v.gain.linearRampToValueAtTime(0.4,t+0.05); v.gain.linearRampToValueAtTime(0,t+1.2);
+  o.connect(v); v.connect(ctx.destination); o.start(t); o.stop(t+1.25);
+  muteUntil=performance.now()+1600; hold=0;
+}
+
+function listen(dt,now){
+  if(!ac||won||cat.t<1)return;
+  if(now<muteUntil){$('msg').textContent='👂 先听…';return;}
+  an.getFloatTimeDomainData(buf);
+  let r=0;for(const v of buf)r+=v*v; r=Math.sqrt(r/buf.length); $('vol').value=r;
+  const gate=0.004*(11-$('sen').value);
+  const f=r>gate?detect(buf,ac.sampleRate):0;
+  const pc=lv().notes[step];
+  if(!f){ hist=[]; hold=Math.max(0,hold-dt); quiet+=dt; if(quiet>0.25)armed=true;
+    $('msg').textContent='请唱 '+label(pc); return; }
+  quiet=0;
+  hist.push(centsOff(f,pc)); if(hist.length>5)hist.shift();
+  const c=[...hist].sort((a,b)=>a-b)[hist.length>>1];
+  const ok=Math.abs(c)<=lv().tol;
+  if(!armed){ if(!ok)armed=true; else {$('msg').textContent='换一口气，再唱一次';return;} }
+  if(ok){ hold+=dt; $('msg').textContent='✅ 很准！保持住'; }
+  else { hold=Math.max(0,hold-dt); $('msg').textContent=c<0?'⬆️ 低了，唱高一点':'⬇️ 高了，唱低一点'; }
+  const m=Math.round(69+12*Math.log2(f/440));
+  $('info').textContent='你唱的是 '+NAMES[((m%12)+12)%12]+'　离目标 '+(c>0?'+':'')+Math.round(c)+' 音分';
+  if(hold>=HOLD){
+    hold=0; armed=false; hist=[]; cat={from:step,to:step+1,t:0}; step++; meow();
+    if(step>=lv().notes.length){won=true;$('msg').textContent='🎉 爬到树顶了！';$('info').textContent='按「重玩」或换下一关';}
+    else prompt_();
+  }
+}
+function meow(){
+  const o=ac.createOscillator(),v=ac.createGain(),t=ac.currentTime;
+  o.frequency.setValueAtTime(600,t);o.frequency.linearRampToValueAtTime(950,t+0.12);o.frequency.linearRampToValueAtTime(700,t+0.35);
+  v.gain.setValueAtTime(0.2,t);v.gain.linearRampToValueAtTime(0,t+0.4);
+  o.connect(v);v.connect(ac.destination);o.start(t);o.stop(t+0.4); muteUntil=performance.now()+600;
+}
+
+/* drawing */
+function oval(x,y,rx,ry,col){g.fillStyle=col;g.beginPath();g.ellipse(x,y,rx,ry,0,0,7);g.fill();}
+function pos(i,W,H){
+  const n=lv().notes.length;
+  if(i===0)return {x:W*0.2,y:H-30};
+  return {x:W/2+(i%2?-1:1)*Math.min(W*0.26,130), y:H-30-(H-100)*i/n};
+}
+function drawCat(x,y,s){
+  g.save();g.translate(x,y);g.scale(s,s);
+  g.strokeStyle='#f39a3d';g.lineWidth=8;g.lineCap='round';
+  g.beginPath();g.moveTo(16,-12);g.quadraticCurveTo(40,-14,32,-38);g.stroke();
+  oval(0,-18,20,18,'#f7a94b'); oval(0,-42,19,16,'#f7a94b');
+  g.fillStyle='#f7a94b';
+  for(const k of [-1,1]){g.beginPath();g.moveTo(k*17,-46);g.lineTo(k*15,-66);g.lineTo(k*3,-56);g.fill();}
+  oval(-7,-45,2.8,3.8,'#222');oval(7,-45,2.8,3.8,'#222');oval(0,-38,3,2,'#d9556b');
+  oval(0,-14,10,10,'#ffe3bd');oval(-10,-2,7,5,'#ffe3bd');oval(10,-2,7,5,'#ffe3bd');
+  g.restore();
+}
+function draw(dt){
+  const d=window.devicePixelRatio||1,W=cv.clientWidth,H=cv.clientHeight;
+  if(cv.width!==Math.round(W*d)||cv.height!==Math.round(H*d)){cv.width=Math.round(W*d);cv.height=Math.round(H*d);}
+  g.setTransform(d,0,0,d,0,0);g.clearRect(0,0,W,H);
+  g.fillStyle='#8fd16a';g.fillRect(0,H-30,W,30);
+  g.fillStyle='#96603a';g.fillRect(W/2-16,50,32,H-80);
+  oval(W/2,45,Math.min(W*0.4,170),55,'#4fae55');
+  const n=lv().notes.length;
+  for(let i=1;i<=n;i++){
+    const p=pos(i,W,H);
+    g.strokeStyle='#96603a';g.lineWidth=10;g.lineCap='round';
+    g.beginPath();g.moveTo(W/2,p.y+8);g.lineTo(p.x,p.y+8);g.stroke();
+    oval(p.x+(i%2?-34:34),p.y+4,16,10,'#5fc063');
+    g.fillStyle='#333';g.font='bold 14px sans-serif';g.textAlign='center';
+    g.fillText(NAMES[lv().notes[i-1]],p.x+(i%2?-34:34),p.y-10);
+  }
+  cat.t=Math.min(1,cat.t+dt*2);
+  const a=pos(cat.from,W,H),b=pos(cat.to,W,H),t=cat.t;
+  const s=Math.min(1,(H-100)/n/62+0.25);
+  drawCat(a.x+(b.x-a.x)*t, a.y+(b.y-a.y)*t-Math.sin(Math.PI*t)*60, s);
+  if(hold>0){g.fillStyle='#fff';g.fillRect(20,H-20,W-40,10);g.fillStyle='#ff8a3d';g.fillRect(20,H-20,(W-40)*Math.min(1,hold/HOLD),10);}
+}
+function loop(now){
+  const dt=Math.min(0.1,(now-last)/1000||0);
+  if(now-lastDet>50){listen(Math.min(0.1,(now-lastDet)/1000),now);lastDet=now;}
+  last=now;draw(dt);requestAnimationFrame(loop);
+}
+$('go').onclick=start;$('hear').onclick=hear;$('lv').onchange=reset;
+requestAnimationFrame(loop);
+</script></body></html>
